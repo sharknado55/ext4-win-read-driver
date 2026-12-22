@@ -1,0 +1,227 @@
+//! ext4-win-driver CLI entry point.
+//!
+//! Thin clap dispatcher; real work lives in [`cmd`].
+
+use anyhow::Result;
+use clap::{Args, Parser, Subcommand};
+use std::path::PathBuf;
+
+use winfsp_fs_skeleton::FsBackend;
+
+mod cmd;
+mod mount;
+mod probe;
+
+/// Plugs ext4 detection into [`winfsp_fs_skeleton`]'s SCM service +
+/// foreground watcher. The four constants identify our consumer to
+/// Windows + WinFsp.Launcher; `detect` is the byte-slice predicate
+/// from [`crate::probe::is_ext4`].
+struct Ext4Backend;
+
+impl FsBackend for Ext4Backend {
+    const FS_NAME: &'static str = "ext4";
+    const SERVICE_NAME: &'static str = "ExtFsWatcher";
+    const LAUNCHER_SERVICE_CLASS: &'static str = "ext4-mount";
+    const FILE_EXTENSION: &'static str = "img";
+
+    fn detect(bytes: &[u8]) -> bool {
+        probe::is_ext4(bytes)
+    }
+}
+
+#[derive(Parser)]
+#[command(
+    name = "ext4",
+    about = "Browse and mount ext4 volumes on Windows, read-only",
+    version
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+/// Shared mount-source flags. `image` is the file or device path; `part`
+/// optionally selects the Nth (1-indexed) partition in a whole-disk image.
+///
+/// `--part 0` is treated as "no partition" (i.e. the same as omitting
+/// the flag). The ExtFsWatcher service relies on this when a disk
+/// arrives without a partition table -- it always passes `--part`
+/// because the WinFsp.Launcher CommandLine template is fixed, and
+/// uses 0 to mean "open the whole device as the ext4 fs".
+#[derive(Args, Clone)]
+struct MountArgs {
+    /// Disk image, ext4 filesystem image, or (Windows) raw device.
+    image: PathBuf,
+    /// 1-indexed partition number when `image` is a whole-disk image.
+    /// See `ext4 parts <image>` for the partition list. `0` is treated
+    /// the same as omitting the flag.
+    #[arg(long, short = 'p')]
+    part: Option<usize>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Print volume info (label, block size, free space, ...).
+    Info {
+        #[command(flatten)]
+        mt: MountArgs,
+    },
+    /// List directory entries.
+    Ls {
+        #[command(flatten)]
+        mt: MountArgs,
+        #[arg(default_value = "/")]
+        path: String,
+    },
+    /// Verifier shape of `ls` for v2 recipe steps. Reads `path`, compares
+    /// the resulting entry set against any combination of `--expect-name`
+    /// (set membership, repeatable) and `--expect-count` (cardinality).
+    /// Exits 0 on all-match, non-zero on any drift; drift detail goes to
+    /// stderr so the harness's per-step `stderr.txt` carries enough to
+    /// triage without re-running. With no flags, just confirms the path
+    /// is a readable directory (open + close succeed) and exits 0.
+    VerifyLs {
+        #[command(flatten)]
+        mt: MountArgs,
+        #[arg(default_value = "/")]
+        path: String,
+        /// Expected directory entry name. Repeat for each name. Order
+        /// doesn't matter; the comparison is set-based.
+        #[arg(long = "expect-name")]
+        expect_names: Vec<String>,
+        /// Expected total entry count (including `.` and `..`).
+        #[arg(long = "expect-count")]
+        expect_count: Option<usize>,
+    },
+    /// Stat a single path.
+    Stat {
+        #[command(flatten)]
+        mt: MountArgs,
+        path: String,
+    },
+    /// Print a file's contents to stdout. Follows symlinks.
+    Cat {
+        #[command(flatten)]
+        mt: MountArgs,
+        path: String,
+        /// Byte offset to start reading from (default: 0).
+        #[arg(long, default_value_t = 0)]
+        offset: u64,
+        /// Maximum number of bytes to read (default: read to EOF).
+        #[arg(long)]
+        length: Option<u64>,
+    },
+    /// Recursive tree listing from /.
+    Tree {
+        #[command(flatten)]
+        mt: MountArgs,
+        #[arg(long, default_value_t = 64)]
+        max_depth: u32,
+        /// Omit inode numbers and sort each directory by name, so the
+        /// output depends only on the tree's names, types and shape,
+        /// not on where the kernel that wrote the image placed them.
+        #[arg(long)]
+        canonical: bool,
+    },
+    /// Inspect partition table (MBR/GPT) of a disk image or raw device.
+    Parts { image: PathBuf },
+    /// Read-only filesystem audit. Walks every directory, compares each
+    /// inode's link count to observed dirent references, and reports
+    /// link-count drift / dangling entries / wrong `..` / etc. Exits 0
+    /// if clean, non-zero if any anomaly is found.
+    Audit {
+        #[command(flatten)]
+        mt: MountArgs,
+        /// Cap directories visited (0 = unbounded). Useful for huge
+        /// volumes where an exhaustive walk would take too long.
+        #[arg(long, default_value_t = 0)]
+        max_dirs: u32,
+        /// Cap entries scanned per directory (0 = unbounded).
+        #[arg(long, default_value_t = 0)]
+        max_entries_per_dir: u32,
+    },
+    /// Print the target of a symbolic link.
+    Readlink {
+        #[command(flatten)]
+        mt: MountArgs,
+        path: String,
+    },
+    /// List extended attribute names for a path (one per line).
+    Listxattr {
+        #[command(flatten)]
+        mt: MountArgs,
+        path: String,
+    },
+    /// Print the raw bytes of one extended attribute to stdout.
+    Getxattr {
+        #[command(flatten)]
+        mt: MountArgs,
+        path: String,
+        name: String,
+    },
+    /// Mount the filesystem on a Windows drive letter via WinFsp.
+    /// Always read-only. Requires the `mount` feature and a Windows host.
+    #[cfg(all(windows, feature = "mount"))]
+    Mount {
+        #[command(flatten)]
+        mt: MountArgs,
+        /// Drive letter (`X:`) or empty directory to mount on.
+        #[arg(long)]
+        drive: String,
+        /// Accepted for compatibility; every mount is read-only.
+        #[arg(long)]
+        ro: bool,
+    },
+    /// Watch for ext4 volumes plugging in (SD cards, USB drives) and
+    /// auto-mount them by spawning `ext4 mount` as a child process.
+    /// Windows-only; on other targets prints a hint and exits.
+    Watch,
+    /// Run as a Windows Service (SCM dispatcher). Same behaviour as
+    /// `watch`, but mounts are launched through WinFsp.Launcher's
+    /// `launchctl-<arch>.exe` so they appear in the active console
+    /// session instead of session 0. Intended to be invoked by the
+    /// SCM, not run interactively. Windows-only; non-Windows builds
+    /// print a hint and exit.
+    #[cfg(windows)]
+    Service,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Cmd::Info { mt } => cmd::info(&mt),
+        Cmd::Ls { mt, path } => cmd::ls(&mt, &path),
+        Cmd::VerifyLs {
+            mt,
+            path,
+            expect_names,
+            expect_count,
+        } => cmd::verify_ls(&mt, &path, &expect_names, expect_count),
+        Cmd::Stat { mt, path } => cmd::stat(&mt, &path),
+        Cmd::Cat {
+            mt,
+            path,
+            offset,
+            length,
+        } => cmd::cat(&mt, &path, offset, length),
+        Cmd::Tree {
+            mt,
+            max_depth,
+            canonical,
+        } => cmd::tree(&mt, max_depth, canonical),
+        Cmd::Parts { image } => cmd::parts(&image),
+        Cmd::Audit {
+            mt,
+            max_dirs,
+            max_entries_per_dir,
+        } => cmd::audit(&mt, max_dirs, max_entries_per_dir),
+        Cmd::Readlink { mt, path } => cmd::readlink(&mt, &path),
+        Cmd::Listxattr { mt, path } => cmd::listxattr(&mt, &path),
+        Cmd::Getxattr { mt, path, name } => cmd::getxattr(&mt, &path, &name),
+        #[cfg(all(windows, feature = "mount"))]
+        Cmd::Mount { mt, drive, ro: _ } => mount::run(mount::Mount::open(&mt)?, &drive),
+        Cmd::Watch => winfsp_fs_skeleton::watch::run::<Ext4Backend>(),
+        #[cfg(windows)]
+        Cmd::Service => winfsp_fs_skeleton::service::run::<Ext4Backend>(),
+    }
+}

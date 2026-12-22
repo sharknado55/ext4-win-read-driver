@@ -1,0 +1,8 @@
+[workspace]
+
+members = [
+    "winfsp",
+    "winfsp-sys"
+]
+
+resolver = "2"
