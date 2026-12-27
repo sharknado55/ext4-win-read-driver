@@ -17,7 +17,7 @@ This is a modified, read-only version of [ext4-win-driver](https://github.com/an
 - Links whose target does not exist are not shown.
 - Characters Windows does not allow in names, such as `:`, are shown as a stand-in symbol. The files open normally.
 - The program is not code-signed, so Windows may warn about it.
-- It has been tested on one PC: Windows 10 Pro 22H2 x64 with one EndeavourOS partition. Mounting after a reboot has not been tested. There is no ARM64 build.
+- It has been tested on one PC: Windows 10 Pro 22H2 x64 with one EndeavourOS partition. There is no ARM64 build.
 
 ## Install
 
